@@ -121,26 +121,32 @@ _help_style() {
 # (and some terminals) start with SSH_AUTH_SOCK unset and `ssh-add` dies with
 # "Could not open a connection to your authentication agent". Pin the socket to
 # a stable path and start one agent only if none is reachable; every shell then
-# reuses it, so a key added once stays loaded until reboot. An empty agent is
-# refilled from the macOS Keychain (--apple-load-keychain), so a reboot does
-# not bring back per-connection passphrase prompts — background ssh users
-# (worktree-sweep fetches) prompt-spam the console otherwise.
-# Requires the passphrase to be IN the Keychain: one-time per machine, run
+# reuses it, so a key added once stays loaded until reboot. Leave empty agents
+# alone: UseKeychain and AddKeysToAgent in ssh/config load keys on first use.
+# Shell startup must never request Keychain access. To save a passphrase, run
 #   ssh-add --apple-use-keychain ~/.ssh/id_ed25519
-# (UseKeychain in ~/.ssh/config only READS the Keychain; it never writes it.)
-# The load fails silently where the Keychain is locked (inbound ssh sessions).
 export SSH_AUTH_SOCK="$HOME/.ssh/agent.sock"
-ssh-add -l >/dev/null 2>&1
-case $? in
-  2)                             # no agent reachable: spawn one, then fill it
-    rm -f "$SSH_AUTH_SOCK"       # clear any stale socket from a dead agent
-    ssh-agent -a "$SSH_AUTH_SOCK" >/dev/null 2>&1
-    ssh-add --apple-load-keychain >/dev/null 2>&1
-    ;;
-  1)                             # agent up but empty (e.g. keys were cleared)
-    ssh-add --apple-load-keychain >/dev/null 2>&1
-    ;;
-esac
+(
+  # Keep the lock file in place. The subshell releases the kernel lock even
+  # on failure; zsystem's default close-on-exec keeps it out of the daemon.
+  umask 077
+  mkdir -p "$HOME/.ssh" || exit
+  zmodload zsh/system || exit
+  : >> "$SSH_AUTH_SOCK.lock" || exit
+  zsystem flock -t 3 -i 0.025 "$SSH_AUTH_SOCK.lock" || exit
+  # Probe *after* locking: another shell may have just replaced a stale socket.
+  ssh-add -l || {
+    (( $? == 2 )) || exit 0
+    [[ ! -L $SSH_AUTH_SOCK ]] || exit 0
+    if [[ -S $SSH_AUTH_SOCK ]]; then
+      rm -f "$SSH_AUTH_SOCK" || exit
+    elif [[ -e $SSH_AUTH_SOCK ]]; then
+      exit 0
+    fi
+    ssh-agent -a "$SSH_AUTH_SOCK"
+    exit $?  # Keep zsh holding the lock through startup, not exec'ing the agent.
+  }
+) </dev/null >/dev/null 2>&1 || true
 
 # prview — PR status at a glance: mergeability, merge state, per-check verdicts
 #
